@@ -14,6 +14,10 @@ concurrency:
 env:
   IMAGE: ghcr.io/jainam004747/lease-ledger-api
 
+defaults:
+  run:
+    shell: bash      # bash -eo pipefail, so a failing command before a | tee still fails the step
+
 jobs:
   test:
     name: Lint and test
@@ -29,21 +33,25 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
-      - run: pytest -v
+      - run: pytest -v 2>&1 | tee pytest.log
+      - name: Add test results to the run summary
+        if: always()
+        run: |
+          { echo "### Tests"; echo '```text'; cat pytest.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   manifests:
     name: Validate Kubernetes manifests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install kubeconform
         run: curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin kubeconform
       - name: Render each overlay and check it against the Kubernetes schemas
@@ -51,7 +59,8 @@ jobs:
           for overlay in k8s/overlays/*/; do
             echo "== $overlay"
             kubectl kustomize "$overlay" | kubeconform -strict -summary -kubernetes-version 1.33.1 -
-          done
+          done 2>&1 | tee manifests.log
+          { echo "### Manifests"; echo '```text'; cat manifests.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   image:
     name: Build, scan and publish image
@@ -61,7 +70,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@v3
       - id: meta
         uses: docker/metadata-action@v5
@@ -84,9 +93,12 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Check the image
         run: |
-          docker image ls "$IMAGE"
-          echo "runs as: $(docker run --rm "$IMAGE:ci" id)"
-          docker run --rm "$IMAGE:ci" python -c "import app.main; print('app imports ok')"
+          {
+            docker image ls "$IMAGE"
+            echo "runs as: $(docker run --rm "$IMAGE:ci" id)"
+            docker run --rm "$IMAGE:ci" python -c "import app.main; print('app imports ok')"
+          } 2>&1 | tee image.log
+          { echo "### Image"; echo '```text'; cat image.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Scan for vulnerabilities (fail on critical ones that have a fix)
         uses: anchore/scan-action@v6
         with:
@@ -112,7 +124,8 @@ jobs:
             [ "${t##*:}" = ci ] && continue
             docker push --quiet "$t"
             echo "pushed $t"
-          done
+          done | tee push.log
+          { echo "### Published"; echo '```text'; cat push.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     name: Deploy to Kubernetes (kind) and test rollouts
@@ -120,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: kind-staging
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: image
@@ -133,24 +146,33 @@ jobs:
         run: kind load docker-image "$IMAGE:ci" --name ledger
       - name: Deploy
         run: |
-          kubectl apply -k k8s/overlays/dev
-          kubectl -n ledger-dev rollout status statefulset/postgres --timeout=180s
-          kubectl -n ledger-dev rollout status deployment/ledger-api --timeout=180s
-          kubectl -n ledger-dev get pods -o wide
+          {
+            kubectl apply -k k8s/overlays/dev
+            kubectl -n ledger-dev rollout status statefulset/postgres --timeout=180s
+            kubectl -n ledger-dev rollout status deployment/ledger-api --timeout=180s
+            kubectl -n ledger-dev get pods -o wide
+          } 2>&1 | tee deploy.log
       - name: Migration logs (two pods started together, one migrated)
         run: |
           for p in $(kubectl -n ledger-dev get pods -l app.kubernetes.io/name=ledger-api -o name); do
             echo "--- $p"
             kubectl -n ledger-dev logs "$p" -c migrate
-          done
+          done 2>&1 | tee migrate.log
       - name: Load sample data
-        run: kubectl -n ledger-dev exec deploy/ledger-api -c api -- python -m app.seed
+        run: kubectl -n ledger-dev exec deploy/ledger-api -c api -- python -m app.seed 2>&1 | tee seed.log
       - name: Smoke test
-        run: bash scripts/smoke.sh
+        run: bash scripts/smoke.sh 2>&1 | tee smoke.log
       - name: Rollouts under traffic
-        run: bash scripts/rollout.sh
+        run: bash scripts/rollout.sh 2>&1 | tee rollout.log
       - name: Cluster state after the run
         if: always()
         run: |
-          kubectl -n ledger-dev get deploy,rs,pods,svc,pdb,networkpolicy
+          kubectl -n ledger-dev get deploy,rs,pods,svc,pdb,networkpolicy 2>&1 | tee state.log
           kubectl -n ledger-dev get events --sort-by=.lastTimestamp | tail -25
+      - name: Add the deploy output to the run summary
+        if: always()
+        run: |
+          for f in deploy migrate seed smoke rollout state; do
+            [ -f "$f.log" ] || continue
+            { echo "### $f"; echo '```text'; cat "$f.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done

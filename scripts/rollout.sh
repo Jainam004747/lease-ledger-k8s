@@ -13,7 +13,13 @@ start_traffic() {   # start_traffic NAME SECONDS
   k delete pod "$1" --ignore-not-found >/dev/null
   k run "$1" --image="$IMAGE" --image-pull-policy=IfNotPresent --restart=Never --quiet \
     -- python -m app.hammer --url http://ledger-api/version --seconds "$2" --rate 20 >/dev/null
-  k wait --for=condition=Ready "pod/$1" --timeout=60s >/dev/null
+  if ! k wait --for=condition=Ready "pod/$1" --timeout=60s >/dev/null; then
+    echo "traffic pod $1 did not start:"
+    k get pod "$1" -o wide
+    k describe pod "$1" | tail -25
+    k logs "$1" || true
+    return 1
+  fi
 }
 
 finish_traffic() {  # finish_traffic NAME -> prints the result, returns its exit code

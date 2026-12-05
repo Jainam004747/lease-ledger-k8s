@@ -6,7 +6,8 @@
 # The traffic generator runs inside the cluster and fails the step if any request fails.
 set -euo pipefail
 NS=${NS:-ledger-dev}
-IMAGE=${IMAGE:-ghcr.io/jainam004747/lease-ledger-api:ci}
+# Not $IMAGE: the workflow already sets that, without a tag, which made kubectl pull :latest.
+IMAGE=${TRAFFIC_IMAGE:-ghcr.io/jainam004747/lease-ledger-api:ci}
 k() { kubectl -n "$NS" "$@"; }
 
 start_traffic() {   # start_traffic NAME SECONDS
